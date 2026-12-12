@@ -6,24 +6,23 @@
 
 ```mermaid
 flowchart LR
-  Client["Producer / Cron"] -->|Enqueue + Idempotency Key| API["Control Plane API"]
-  API -->|Persist State| PG[(PostgreSQL Ledger)]
-  API -->|Ready / Delayed Stream| Redis[(Redis Streams + ZSET)]
-  Redis --> Worker["Worker Pool (Heartbeats + Concurrency)"]
-  Worker -->|Success / Retry / DLQ| PG
-  API -->|SSE Telemetry| UI["Observability Console"]
+  Client["Producer / Cron"] -->|Enqueue + Idempotency Key| Broker["RedisQueueBroker"]
+  Broker -->|Immediate| Stream["Redis Streams (XGROUP)"]
+  Broker -->|Delayed / Retry| ZSet["Redis Sorted Set + Lua Promotion"]
+  Stream --> Worker["PulseWorker Pool (Concurrency + Heartbeats)"]
+  Worker -->|Retries Exhausted| DLQ["Dead-Letter Queue + Postgres Ledger"]
 ```
 
-## Implemented (Milestone 1)
+## Implemented (Milestones 1–2)
 
-- **Core Domain Contracts (`packages/core/src/types.ts`):** Strict types for job lifecycle states (`pending`, `delayed`, `active`, `completed`, `failed`, `dead_letter`), retry policies, worker heartbeats, and queue metrics.
-- **Retry & Full-Jitter Backoff Engine (`packages/core/src/backoff.ts`):** Bounded exponential backoff with full jitter to prevent retry storms when downstream dependencies recover.
-- **PostgreSQL Persistence Schema (`migrations/001_initial_schema.sql`):** Indexed job dispatch table with idempotency uniqueness constraints, execution attempt logs, and worker heartbeat tracking.
-- **Automated Verification:** `node:test` unit suite + GitHub Actions CI (`typecheck`, `build`, `test`).
+- **Core Domain & Jitter Backoff (`packages/core/src/backoff.ts`):** Bounded exponential backoff with full jitter and retry-budget enforcement.
+- **Redis Queue Broker (`packages/core/src/broker.ts`):** Consumer-group delivery via Redis Streams, atomic Lua script promotion for delayed/retry jobs in Redis Sorted Sets, worker heartbeats, and DLQ inspection.
+- **Worker Runtime (`packages/core/src/worker.ts`):** Concurrency-bounded handler execution, automatic retry scheduling, and graceful `stop()` draining.
+- **PostgreSQL Schema (`migrations/001_initial_schema.sql`):** Indexed job ledger, execution attempt history, and worker heartbeats.
+- **Automated Verification:** Unit + live Redis integration tests (`node:test`) running in GitHub Actions CI with a Redis 7 service container.
 
 ## Upcoming Milestones
 
-- **M2:** Redis Streams + Sorted Set delayed-job broker and graceful worker runtime
 - **M3:** HTTP Control Plane & Server-Sent Events (SSE) live stream
 - **M4:** Next.js observability dashboard with one-click DLQ replay
 - **M5:** Cron workflows, throughput benchmarks, and Docker Compose stack
@@ -33,5 +32,5 @@ flowchart LR
 ```bash
 npm install
 npm run typecheck
-npm test
+npm test   # requires local Redis at redis://127.0.0.1:6379
 ```
