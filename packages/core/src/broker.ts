@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { Redis } from "ioredis";
 import { computeRetryDelayMs, resolveRetryPolicy } from "./backoff.js";
-import type { EnqueueOptions, RetryPolicy } from "./types.js";
+import type { PulseEventBus } from "./events.js";
+import type { EnqueueOptions, RetryPolicy, WorkerHeartbeat } from "./types.js";
 
 export interface BrokerJobEnvelope {
   id: string;
@@ -13,6 +14,18 @@ export interface BrokerJobEnvelope {
   retryPolicy: RetryPolicy;
   idempotencyKey: string | null;
   enqueuedAt: string;
+}
+
+export interface DeadLetterJobRecord extends BrokerJobEnvelope {
+  failedAt: string;
+  lastError: string;
+}
+
+export interface BrokerQueueStats {
+  queue: string;
+  streamLength: number;
+  delayedCount: number;
+  dlqCount: number;
 }
 
 const PROMOTE_DELAYED_LUA = `
@@ -38,18 +51,20 @@ export interface RedisQueueBrokerOptions {
   redisUrl?: string;
   redis?: Redis;
   keyPrefix?: string;
+  eventBus?: PulseEventBus;
 }
 
 /**
  * Redis-backed distributed broker combining:
  * - Redis Streams with consumer groups for reliable at-least-once delivery
  * - Redis Sorted Sets (ZSET) + atomic Lua promotion for delayed & retry jobs
- * - Dead-letter list & worker heartbeat keys
+ * - Dead-letter list, replay, queue stats & worker heartbeat keys
  */
 export class RedisQueueBroker {
   private readonly redis: Redis;
   private readonly ownsClient: boolean;
   private readonly prefix: string;
+  readonly eventBus?: PulseEventBus;
 
   constructor(options: RedisQueueBrokerOptions = {}) {
     if (options.redis) {
@@ -62,6 +77,7 @@ export class RedisQueueBroker {
       this.ownsClient = true;
     }
     this.prefix = options.keyPrefix ?? "pq";
+    this.eventBus = options.eventBus;
   }
 
   streamKey(queue: string): string {
@@ -111,17 +127,23 @@ export class RedisQueueBroker {
     if (options.delayMs && options.delayMs > 0) {
       const dueAt = Date.now() + options.delayMs;
       await this.redis.zadd(this.delayedKey(options.queue), dueAt, JSON.stringify(envelope));
-      return envelope;
+    } else {
+      await this.ensureGroup(options.queue);
+      await this.redis.xadd(this.streamKey(options.queue), "*", "job", JSON.stringify(envelope));
     }
 
-    await this.ensureGroup(options.queue);
-    await this.redis.xadd(this.streamKey(options.queue), "*", "job", JSON.stringify(envelope));
+    this.eventBus?.publish({
+      type: "job.enqueued",
+      queue: envelope.queue,
+      jobId: envelope.id,
+      jobName: envelope.name,
+      attempt: envelope.attempt,
+      timestamp: new Date().toISOString(),
+    });
+
     return envelope;
   }
 
-  /**
-   * Atomically moves due delayed/retry jobs from the ZSET into the active Redis Stream.
-   */
   async promoteDueDelayed(queue: string, batchSize: number = 50): Promise<number> {
     await this.ensureGroup(queue);
     const moved = await this.redis.eval(
@@ -135,9 +157,6 @@ export class RedisQueueBroker {
     return Number(moved);
   }
 
-  /**
-   * Claims up to `count` jobs for a specific worker consumer.
-   */
   async claimJobs(
     queue: string,
     consumerId: string,
@@ -194,6 +213,17 @@ export class RedisQueueBroker {
       dueAt,
       JSON.stringify({ ...nextEnvelope, lastError: errorMessage })
     );
+
+    this.eventBus?.publish({
+      type: "job.retried",
+      queue: job.queue,
+      jobId: job.id,
+      jobName: job.name,
+      attempt: nextEnvelope.attempt,
+      timestamp: new Date().toISOString(),
+      detail: errorMessage,
+    });
+
     return delayMs;
   }
 
@@ -209,11 +239,71 @@ export class RedisQueueBroker {
         lastError: errorMessage,
       })
     );
+
+    this.eventBus?.publish({
+      type: "job.dead_letter",
+      queue: job.queue,
+      jobId: job.id,
+      jobName: job.name,
+      attempt: job.attempt,
+      timestamp: new Date().toISOString(),
+      detail: errorMessage,
+    });
   }
 
-  async getDeadLetterJobs(queue: string, limit: number = 50): Promise<Record<string, unknown>[]> {
+  async getDeadLetterJobs(queue: string, limit: number = 50): Promise<DeadLetterJobRecord[]> {
     const items = await this.redis.lrange(this.dlqKey(queue), 0, limit - 1);
-    return items.map((item) => JSON.parse(item) as Record<string, unknown>);
+    return items.map((item) => JSON.parse(item) as DeadLetterJobRecord);
+  }
+
+  /**
+   * Removes a specific job from the Dead-Letter Queue and re-enqueues it with attempt reset to 1.
+   */
+  async replayDeadLetterJob(queue: string, jobId: string): Promise<BrokerJobEnvelope | null> {
+    const dlqKey = this.dlqKey(queue);
+    const rawItems = await this.redis.lrange(dlqKey, 0, -1);
+
+    for (const raw of rawItems) {
+      const parsed = JSON.parse(raw) as DeadLetterJobRecord;
+      if (parsed.id === jobId) {
+        const removed = await this.redis.lrem(dlqKey, 1, raw);
+        if (removed === 0) return null;
+
+        const replayed: BrokerJobEnvelope = {
+          id: parsed.id,
+          queue: parsed.queue,
+          name: parsed.name,
+          payload: parsed.payload,
+          attempt: 1,
+          retryPolicy: parsed.retryPolicy,
+          idempotencyKey: parsed.idempotencyKey,
+          enqueuedAt: new Date().toISOString(),
+        };
+
+        await this.ensureGroup(queue);
+        await this.redis.xadd(this.streamKey(queue), "*", "job", JSON.stringify(replayed));
+        this.eventBus?.publish({
+          type: "dlq.replayed",
+          queue,
+          jobId: replayed.id,
+          jobName: replayed.name,
+          attempt: 1,
+          timestamp: new Date().toISOString(),
+        });
+        return replayed;
+      }
+    }
+
+    return null;
+  }
+
+  async getQueueStats(queue: string): Promise<BrokerQueueStats> {
+    const [streamLength, delayedCount, dlqCount] = await Promise.all([
+      this.redis.xlen(this.streamKey(queue)),
+      this.redis.zcard(this.delayedKey(queue)),
+      this.redis.llen(this.dlqKey(queue)),
+    ]);
+    return { queue, streamLength, delayedCount, dlqCount };
   }
 
   async recordHeartbeat(
@@ -231,6 +321,19 @@ export class RedisQueueBroker {
       lastSeenAt: new Date().toISOString(),
     });
     await this.redis.set(this.heartbeatKey(workerId), payload, "EX", ttlSeconds);
+  }
+
+  async listActiveWorkers(): Promise<WorkerHeartbeat[]> {
+    const keys = await this.redis.keys(`${this.prefix}:worker:*`);
+    if (keys.length === 0) return [];
+    const values = await this.redis.mget(...keys);
+    return values
+      .filter((v): v is string => typeof v === "string")
+      .map((raw) => JSON.parse(raw) as WorkerHeartbeat);
+  }
+
+  async ping(): Promise<boolean> {
+    return (await this.redis.ping()) === "PONG";
   }
 
   async close(): Promise<void> {

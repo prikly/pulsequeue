@@ -119,6 +119,14 @@ export class PulseWorker {
       if (job.streamEntryId) {
         await this.broker.ackJob(this.queue, job.streamEntryId);
       }
+      this.broker.eventBus?.publish({
+        type: "job.completed",
+        queue: job.queue,
+        jobId: job.id,
+        jobName: job.name,
+        attempt: job.attempt,
+        timestamp: new Date().toISOString(),
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (canRetryJob(job.attempt, job.retryPolicy)) {
