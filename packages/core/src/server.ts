@@ -1,4 +1,6 @@
+import { existsSync, readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { extname, join, resolve } from "node:path";
 import type { RedisQueueBroker } from "./broker.js";
 import type { PulseEventBus } from "./events.js";
 import type { EnqueueOptions } from "./types.js";
@@ -6,7 +8,16 @@ import type { EnqueueOptions } from "./types.js";
 export interface ControlPlaneOptions {
   broker: RedisQueueBroker;
   eventBus?: PulseEventBus;
+  staticDir?: string;
 }
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".json": "application/json",
+};
 
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
@@ -23,8 +34,25 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
-  res.writeHead(statusCode, { "Content-Type": "application/json" });
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+  });
   res.end(JSON.stringify(body));
+}
+
+function tryServeStatic(res: ServerResponse, staticDir: string | undefined, pathname: string): boolean {
+  if (!staticDir || !existsSync(staticDir)) return false;
+  const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const root = resolve(staticDir);
+  const target = resolve(join(root, rel));
+  if (!target.startsWith(root) || !existsSync(target)) return false;
+  const ext = extname(target);
+  res.writeHead(200, { "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream" });
+  res.end(readFileSync(target));
+  return true;
 }
 
 function validateEnqueuePayload(body: Record<string, unknown>): EnqueueOptions {
@@ -66,6 +94,16 @@ export function createControlPlaneHandler(options: ControlPlaneOptions) {
     const method = req.method ?? "GET";
     const url = new URL(req.url ?? "/", "http://localhost");
     const pathname = url.pathname;
+
+    if (method === "OPTIONS") {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+      });
+      res.end();
+      return;
+    }
 
     try {
       if (method === "GET" && pathname === "/health") {
@@ -123,6 +161,7 @@ export function createControlPlaneHandler(options: ControlPlaneOptions) {
           "Content-Type": "text/event-stream",
           "Cache-Control": "no-cache",
           Connection: "keep-alive",
+          "Access-Control-Allow-Origin": "*",
         });
         res.write(`event: connected\ndata: ${JSON.stringify({ ok: true })}\n\n`);
 
@@ -139,6 +178,10 @@ export function createControlPlaneHandler(options: ControlPlaneOptions) {
           unsubscribe();
           res.end();
         });
+        return;
+      }
+
+      if (method === "GET" && tryServeStatic(res, options.staticDir, pathname)) {
         return;
       }
 
