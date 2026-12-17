@@ -1,12 +1,14 @@
 {
   "name": "pulsequeue",
-  "version": "0.4.0",
+  "version": "1.0.0",
   "description": "Distributed background job queue, retry engine, and observability platform",
   "type": "module",
   "private": true,
   "scripts": {
     "typecheck": "tsc --noEmit && npm --prefix apps/web run typecheck",
     "build": "tsc -p tsconfig.json",
+    "start": "npm run build && node dist/packages/core/src/bin.js",
+    "bench": "npm run build && node dist/scripts/bench.js",
     "web:build": "npm --prefix apps/web run build",
     "test": "npm run build && node --test dist/packages/core/tests/*.test.js"
   },

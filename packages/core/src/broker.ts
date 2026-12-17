@@ -14,6 +14,7 @@ export interface BrokerJobEnvelope {
   retryPolicy: RetryPolicy;
   idempotencyKey: string | null;
   enqueuedAt: string;
+  deduplicated?: boolean;
 }
 
 export interface DeadLetterJobRecord extends BrokerJobEnvelope {
@@ -52,18 +53,21 @@ export interface RedisQueueBrokerOptions {
   redis?: Redis;
   keyPrefix?: string;
   eventBus?: PulseEventBus;
+  idempotencyTtlSeconds?: number;
 }
 
 /**
  * Redis-backed distributed broker combining:
  * - Redis Streams with consumer groups for reliable at-least-once delivery
  * - Redis Sorted Sets (ZSET) + atomic Lua promotion for delayed & retry jobs
+ * - Idempotency key deduplication via SET NX EX
  * - Dead-letter list, replay, queue stats & worker heartbeat keys
  */
 export class RedisQueueBroker {
   private readonly redis: Redis;
   private readonly ownsClient: boolean;
   private readonly prefix: string;
+  private readonly idempotencyTtlSeconds: number;
   readonly eventBus?: PulseEventBus;
 
   constructor(options: RedisQueueBrokerOptions = {}) {
@@ -77,6 +81,7 @@ export class RedisQueueBroker {
       this.ownsClient = true;
     }
     this.prefix = options.keyPrefix ?? "pq";
+    this.idempotencyTtlSeconds = options.idempotencyTtlSeconds ?? 3600;
     this.eventBus = options.eventBus;
   }
 
@@ -90,6 +95,10 @@ export class RedisQueueBroker {
 
   dlqKey(queue: string): string {
     return `${this.prefix}:dlq:${queue}`;
+  }
+
+  idempotencyKeyPath(queue: string, key: string): string {
+    return `${this.prefix}:idem:${queue}:${key}`;
   }
 
   heartbeatKey(workerId: string): string {
@@ -113,8 +122,9 @@ export class RedisQueueBroker {
 
   async enqueue(options: EnqueueOptions): Promise<BrokerJobEnvelope> {
     const retryPolicy = resolveRetryPolicy(options.retryPolicy);
+    const id = randomUUID();
     const envelope: BrokerJobEnvelope = {
-      id: randomUUID(),
+      id,
       queue: options.queue,
       name: options.name,
       payload: options.payload,
@@ -123,6 +133,24 @@ export class RedisQueueBroker {
       idempotencyKey: options.idempotencyKey ?? null,
       enqueuedAt: new Date().toISOString(),
     };
+
+    if (options.idempotencyKey) {
+      const redisKey = this.idempotencyKeyPath(options.queue, options.idempotencyKey);
+      const claimed = await this.redis.set(
+        redisKey,
+        JSON.stringify(envelope),
+        "EX",
+        this.idempotencyTtlSeconds,
+        "NX"
+      );
+      if (claimed !== "OK") {
+        const existingRaw = await this.redis.get(redisKey);
+        if (existingRaw) {
+          const existing = JSON.parse(existingRaw) as BrokerJobEnvelope;
+          return { ...existing, deduplicated: true };
+        }
+      }
+    }
 
     if (options.delayMs && options.delayMs > 0) {
       const dueAt = Date.now() + options.delayMs;
@@ -256,9 +284,6 @@ export class RedisQueueBroker {
     return items.map((item) => JSON.parse(item) as DeadLetterJobRecord);
   }
 
-  /**
-   * Removes a specific job from the Dead-Letter Queue and re-enqueues it with attempt reset to 1.
-   */
   async replayDeadLetterJob(queue: string, jobId: string): Promise<BrokerJobEnvelope | null> {
     const dlqKey = this.dlqKey(queue);
     const rawItems = await this.redis.lrange(dlqKey, 0, -1);
