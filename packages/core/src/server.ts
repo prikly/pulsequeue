@@ -3,12 +3,16 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { extname, join, resolve } from "node:path";
 import type { RedisQueueBroker } from "./broker.js";
 import type { PulseEventBus } from "./events.js";
+import { PulseMetrics } from "./metrics.js";
+import type { PostgresJobLedger } from "./pg-ledger.js";
 import type { EnqueueOptions } from "./types.js";
 
 export interface ControlPlaneOptions {
   broker: RedisQueueBroker;
   eventBus?: PulseEventBus;
   staticDir?: string;
+  metrics?: PulseMetrics;
+  ledger?: PostgresJobLedger;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -89,6 +93,10 @@ function validateEnqueuePayload(body: Record<string, unknown>): EnqueueOptions {
  */
 export function createControlPlaneHandler(options: ControlPlaneOptions) {
   const bus = options.eventBus ?? options.broker.eventBus;
+  const metrics = options.metrics ?? new PulseMetrics();
+  if (bus && !options.metrics) {
+    metrics.attach(bus);
+  }
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = req.method ?? "GET";
@@ -115,11 +123,31 @@ export function createControlPlaneHandler(options: ControlPlaneOptions) {
         return;
       }
 
+      if (method === "GET" && pathname === "/metrics") {
+        res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
+        res.end(metrics.toPrometheus());
+        return;
+      }
+
       if (method === "POST" && pathname === "/api/v1/jobs") {
         const body = await readJsonBody(req);
         const enqueueOpts = validateEnqueuePayload(body);
         const job = await options.broker.enqueue(enqueueOpts);
+        if (options.ledger && !job.deduplicated) {
+          await options.ledger.recordEnqueued(job);
+        }
         sendJson(res, 201, { job });
+        return;
+      }
+
+      const attemptsMatch = /^\/api\/v1\/jobs\/([^/]+)\/attempts$/.exec(pathname);
+      if (method === "GET" && attemptsMatch) {
+        if (!options.ledger) {
+          sendJson(res, 501, { error: "ledger_disabled", message: "PostgreSQL ledger not configured" });
+          return;
+        }
+        const attempts = await options.ledger.getJobAttempts(decodeURIComponent(attemptsMatch[1]));
+        sendJson(res, 200, { count: attempts.length, attempts });
         return;
       }
 

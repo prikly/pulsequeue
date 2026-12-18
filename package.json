@@ -1,6 +1,6 @@
 {
   "name": "pulsequeue",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Distributed background job queue, retry engine, and observability platform",
   "type": "module",
   "private": true,
@@ -13,10 +13,12 @@
     "test": "npm run build && node --test dist/packages/core/tests/*.test.js"
   },
   "dependencies": {
-    "ioredis": "^5.4.2"
+    "ioredis": "^5.4.2",
+    "pg": "^8.13.1"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
+    "@types/pg": "^8.11.10",
     "typescript": "^5.7.2"
   },
   "engines": {
